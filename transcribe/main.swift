@@ -13,6 +13,49 @@ func enablePunctuationIfPossible(_ request: SFSpeechRecognitionRequest) {
     #endif
 }
 
+func getDefaultLocaleIdentifier() -> String {
+    if let recognizer = SFSpeechRecognizer() {
+        return recognizer.locale.identifier.replacingOccurrences(of: "_", with: "-")
+    }
+    return "en-US" // Fallback if system language is completely unsupported
+}
+
+func getSupportedLocalesString() -> String {
+    let locales = SFSpeechRecognizer.supportedLocales().map { $0.identifier }.sorted()
+    // let locales = SFSpeechRecognizer.supportedLocales().map { 
+    //     $0.identifier.replacingOccurrences(of: "_", with: "-") 
+    // }.sorted()
+    if locales.isEmpty { return "  (None found - ensure Dictation is enabled in System Settings)\n" }
+    var result = ""
+    // Print in rows of 6 for readability
+    for i in stride(from: 0, to: locales.count, by: 6) {
+        let end = min(i + 6, locales.count)
+        result += "  " + locales[i..<end].joined(separator: ", ") + "\n"
+    }
+    return result
+}
+
+func printHelp(defaultLocale: String) {
+    let helpText = """
+    transcriber - macOS Speech-to-Text CLI
+    
+    Usage:
+      transcriber -i <audio_file> [options]
+      rec ... | transcriber [options]
+    
+    Options:
+      -i, --input <path>     Path to audio file (WAV, MP3, M4A, FLAC, AIFF)
+      -l, --language <code>  Language code (e.g., en-US, th-TH). Default: \(defaultLocale)
+      -f, --final            Output only the final transcription result
+      --local-only           Require on-device recognition (fails if not supported)
+      -h, --help             Show this help menu
+    
+    Supported Locales:
+    \(getSupportedLocalesString())
+    """
+    print(helpText)
+}
+
 func emitErrorAndExit(domain: String, code: Int, message: String, hint: String? = nil) -> Never {
     var errorResponse: [String: Any] = [
         "error": true,
@@ -40,9 +83,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
-        var locale = Locale(identifier: "en-US")
+        let defaultLocaleId = getDefaultLocaleIdentifier()
+        var locale = Locale(identifier: defaultLocaleId)
         var inputFilePath: String? = nil
-	    var finalOnly = false
+        var finalOnly = false
+        var localOnly = false
+        var showHelp = false
 
         var i = 1
         while i < args.count {
@@ -57,7 +103,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else if arg == "-l" || arg == "--language" {
                 if i + 1 < args.count {
-                    locale = Locale(identifier: args[i + 1])
+                    locale = Locale(identifier: args[i + 1].replacingOccurrences(of: "_", with: "-"))
                     i += 2
                     continue
                 } else {
@@ -67,14 +113,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 finalOnly = true
                 i += 1
                 continue
+            } else if arg == "--local-only" {
+                localOnly = true
+                i += 1
+                continue
+            } else if arg == "-h" || arg == "--help" {
+                showHelp = true
+                i += 1
+                continue
             } else if !arg.hasPrefix("-") {
                 // Fallback for backward compatibility (e.g., `transcriber th`)
-                locale = Locale(identifier: arg)
+                locale = Locale(identifier: arg.replacingOccurrences(of: "_", with: "-"))
             }
             i += 1
         }
 
+		// If --help is passed, OR if no input file and stdin is an interactive terminal (TTY)
+        let isStdinTTY = isatty(STDIN_FILENO) != 0
+        if showHelp || (inputFilePath == nil && isStdinTTY) {
+            printHelp(defaultLocale: defaultLocaleId)
+            app.terminate(self)
+            exit(0)
+        }
+
         let speechRecognizer = SFSpeechRecognizer(locale: locale)
+        
+        guard let guardedSpeechRecognizer = speechRecognizer else {
+            emitErrorAndExit(
+                domain: "SFSpeechRecognizer",
+                code: 400,
+                message: "Unable to create a SpeechRecognizer object for locale '\(locale.identifier)'.",
+                hint: "The language code is unsupported. Run with --help to see available locales."
+            )
+        }
+
         SFSpeechRecognizer.requestAuthorization({ (authStatus: SFSpeechRecognizerAuthorizationStatus) in
             if authStatus != .authorized {
                 emitErrorAndExit(
@@ -84,17 +156,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     hint: "Make sure Dictation is enabled in System Preferences > Keyboard > Dictation, or enable Siri."
                 )
             }
-
-            guard let guardedSpeechRecognizer = speechRecognizer else {
-                emitErrorAndExit(
-                    domain: "SFSpeechRecognizer",
-                    code: 400,
-                    message: "Unable to create a SpeechRecognizer object for locale '\(locale.identifier)'.",
-                    hint: "The specified language code might be unsupported by Apple's Speech framework."
-                )
-            }
-
-            let onDeviceOnly = ProcessInfo.processInfo.environment["TRANSCRIBE_ON_DEVICE_ONLY"] == "1"
 
             let taskCallback: (SFSpeechRecognitionResult?, Error?) -> Void = { result, error in
                 var isFinal = false
@@ -146,7 +207,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let url = URL(fileURLWithPath: filePath)
                 let request = SFSpeechURLRecognitionRequest(url: url)
                 request.shouldReportPartialResults = !finalOnly
-                if onDeviceOnly { request.requiresOnDeviceRecognition = true }
+                if localOnly { request.requiresOnDeviceRecognition = true }
 
                 // if #available(macOS 13.0, *) {
                 //     request.addsPunctuation = true
@@ -159,7 +220,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // STDIN MODE: Original behavior for raw PCM pipes
                 let request = SFSpeechAudioBufferRecognitionRequest()
                 request.shouldReportPartialResults = !finalOnly
-                if onDeviceOnly { request.requiresOnDeviceRecognition = true }
+                if localOnly { request.requiresOnDeviceRecognition = true }
 
                 // if #available(macOS 13.0, *) {
                 //     request.addsPunctuation = true
