@@ -1,19 +1,58 @@
 import Foundation
 import Speech
 import AppKit
+import AVFoundation
 
 let app = NSApplication.shared
 
+func enablePunctuationIfPossible(_ request: SFSpeechRecognitionRequest) {
+    #if compiler(>=5.7.1)          // Xcode 14.1+: first toolchain with the macOS 13 SDK
+    if #available(macOS 13.0, *) {
+        request.addsPunctuation = true
+    }
+    #endif
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate {
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionRequest: SFSpeechRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // get language from command line
         let args = CommandLine.arguments
         var locale = Locale(identifier: "en-US")
-        if args.count > 1 {
-            locale = Locale(identifier: args[1])
+        var inputFilePath: String? = nil
+	    var finalOnly = false
+        
+        var i = 1
+        while i < args.count {
+            let arg = args[i]
+            if arg == "-i" || arg == "--input" {
+                if i + 1 < args.count {
+                    inputFilePath = args[i + 1]
+                    i += 2
+                    continue
+                } else {
+                    print("Error: Missing file path for \(arg)")
+                    exit(1)
+                }
+            } else if arg == "-l" || arg == "--language" {
+                if i + 1 < args.count {
+                    locale = Locale(identifier: args[i + 1])
+                    i += 2
+                    continue
+                } else {
+                    print("Error: Missing locale for \(arg)")
+                    exit(1)
+                }
+            } else if arg == "-f" || arg == "--final" {
+                finalOnly = true
+                i += 1
+                continue
+            } else if !arg.hasPrefix("-") {
+                // Fallback for backward compatibility (e.g., `transcriber th`)
+                locale = Locale(identifier: arg)
+            }
+            i += 1
         }
 
         let speechRecognizer = SFSpeechRecognizer(locale: locale)
@@ -21,18 +60,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if authStatus != .authorized {
                 fatalError("Speech recognition authorization not granted.")
             }
-            self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
 
             guard let guardedSpeechRecognizer = speechRecognizer else { fatalError("Unable to create a SpeechRecognizer object") }
-            guard let recognitionRequest = self.recognitionRequest else { fatalError("Unable to create a SFSpeechAudioBufferRecognitionRequest object") }
-            recognitionRequest.shouldReportPartialResults = true
-            recognitionRequest.addsPunctuation = true
-            if let onDeviceOnly = ProcessInfo.processInfo.environment["TRANSCRIBE_ON_DEVICE_ONLY"] {
-                if onDeviceOnly == "1" {
-                    recognitionRequest.requiresOnDeviceRecognition = true
-                }
-            }
-            self.recognitionTask = guardedSpeechRecognizer.recognitionTask(with: recognitionRequest) { result, error in
+
+            let onDeviceOnly = ProcessInfo.processInfo.environment["TRANSCRIBE_ON_DEVICE_ONLY"] == "1"
+
+            // 2. Shared Callback for both File and Stdin approaches
+            let taskCallback: (SFSpeechRecognitionResult?, Error?) -> Void = { result, error in
                 var isFinal = false
                 if let result = result {
                     isFinal = result.isFinal
@@ -67,7 +101,36 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     app.terminate(self)
                 }
             }
-            self.readAudioFromStandardInput()
+
+            if let filePath = inputFilePath {
+                // FILE MODE: Let Apple's framework decode the audio file
+                let url = URL(fileURLWithPath: filePath)
+                let request = SFSpeechURLRecognitionRequest(url: url)
+                request.shouldReportPartialResults = !finalOnly
+                if onDeviceOnly { request.requiresOnDeviceRecognition = true }
+
+                // if #available(macOS 13.0, *) {
+                //     request.addsPunctuation = true
+                // }
+                enablePunctuationIfPossible(request)
+                
+                self.recognitionRequest = request
+                self.recognitionTask = guardedSpeechRecognizer.recognitionTask(with: request, resultHandler: taskCallback)
+            } else {
+                // STDIN MODE: Original behavior for raw PCM pipes
+                let request = SFSpeechAudioBufferRecognitionRequest()
+                request.shouldReportPartialResults = !finalOnly
+                if onDeviceOnly { request.requiresOnDeviceRecognition = true }
+
+                // if #available(macOS 13.0, *) {
+                //     request.addsPunctuation = true
+                // }
+                enablePunctuationIfPossible(request)
+                
+                self.recognitionRequest = request
+                self.recognitionTask = guardedSpeechRecognizer.recognitionTask(with: request, resultHandler: taskCallback)
+                self.readAudioFromStandardInput()
+            }
         })
     }
     
@@ -89,12 +152,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 data.withUnsafeBytes { bufferPointer in
                     audioBufferPointer.initialize(from: bufferPointer, count: data.count / 2)
                 }
-                self.recognitionRequest?.append(audioBuffer)
+                
+                // Safely cast back to the buffer subclass to append data
+                if let bufferReq = self.recognitionRequest as? SFSpeechAudioBufferRecognitionRequest {
+                    bufferReq.append(audioBuffer)
+                }
             }
             
             if done {
-                // Mark the end of the audio stream.
-                self.recognitionRequest?.endAudio()
+                if let bufferReq = self.recognitionRequest as? SFSpeechAudioBufferRecognitionRequest {
+                    bufferReq.endAudio()
+                }
             }
         }
         ioChannel.resume()
