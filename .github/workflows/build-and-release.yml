@@ -4,12 +4,16 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'README.md'
     tags:
-      - 'v*' # Triggers release creation when you push a tag like v1.0.0
+      - 'v*'
   pull_request:
     branches:
       - main
-
+    paths-ignore:
+    - 'README.md'
+  
 jobs:
   build:
     runs-on: macos-15
