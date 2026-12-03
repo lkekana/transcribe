@@ -21,10 +21,7 @@ func getDefaultLocaleIdentifier() -> String {
 }
 
 func getSupportedLocalesString() -> String {
-    let locales = SFSpeechRecognizer.supportedLocales().map { $0.identifier }.sorted()
-    // let locales = SFSpeechRecognizer.supportedLocales().map { 
-    //     $0.identifier.replacingOccurrences(of: "_", with: "-") 
-    // }.sorted()
+    let locales = SFSpeechRecognizer.supportedLocales().map { $0.identifier.replacingOccurrences(of: "_", with: "-") }.sorted()
     if locales.isEmpty { return "  (None found - ensure Dictation is enabled in System Settings)\n" }
     var result = ""
     // Print in rows of 6 for readability
@@ -35,7 +32,17 @@ func getSupportedLocalesString() -> String {
     return result
 }
 
-func printHelp(defaultLocale: String) {
+func getOfflineSupportedLocales() -> [String] {
+    let allLocales = SFSpeechRecognizer.supportedLocales()
+    let offlineLocales = allLocales.filter { locale in
+        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
+        return recognizer.supportsOnDeviceRecognition
+    }
+    return offlineLocales.map { $0.identifier.replacingOccurrences(of: "_", with: "-") }.sorted()
+}
+
+func printHelp(defaultLocale: String, offlineLocales: [String]) {
+    let offlineString = offlineLocales.isEmpty ? "  (None available - download languages in System Settings)\n" : "  " + offlineLocales.joined(separator: ", ") + "\n"
     let helpText = """
     transcriber - macOS Speech-to-Text CLI
     
@@ -47,16 +54,65 @@ func printHelp(defaultLocale: String) {
       -i, --input <path>     Path to audio file (WAV, MP3, M4A, FLAC, AIFF)
       -l, --language <code>  Language code (e.g., en-US, th-TH). Default: \(defaultLocale)
       -f, --final            Output only the final transcription result
-      --local-only           Require on-device recognition (fails if not supported)
+      --local-only           Require on-device recognition (fails if not supported/downloaded)
       -h, --help             Show this help menu
     
-    Supported Locales:
+    Notes:
+      • Online transcription is generally more accurate than local/on-device.
+      • Online dictation has a strict 1-minute limit.
+        Files longer than 1 minute will only have their first minute transcribed.
+    
+    Supported Locales (Online):
     \(getSupportedLocalesString())
+    Supported Locales (Offline / --local-only):
+    \(offlineString)
     """
     print(helpText)
 }
 
-func emitErrorAndExit(domain: String, code: Int, message: String, hint: String? = nil) -> Never {
+func emitWarning(_ message: String) {
+    let yellow = "\u{001B}[33m"
+    let reset = "\u{001B}[0m"
+    if let errData = "\(yellow)Warning: \(message)\(reset)\n".data(using: .utf8) {
+        FileHandle.standardError.write(errData)
+    }
+}
+
+func getHint(for error: NSError) -> String {
+    let domain = error.domain
+    let code = error.code
+    
+    if domain == "kAFAssistantErrorDomain" {
+        switch code {
+        case 203: return "Network timeout or server issue. Try again."
+        case 209: return "Session interrupted. Stop previous tasks before starting new ones."
+        case 1100: return "Previous recognition instance still active."
+        case 1101, 1107: return "Connection invalidated or audio exceeded the 1-minute limit."
+        case 1103: return "On-device models are missing. Download the language in System Settings > Keyboard > Dictation."
+        case 1110: return "No speech recognized due to silence or background noise."
+        case 1700: return "Request unauthorized. Check Info.plist permissions."
+        default: break
+        }
+    } else if domain == "kLSRErrorDomain" {
+        switch code {
+        case 102: return "On-device dictation models are missing. Download the language in System Settings."
+        case 201: return "Siri or Dictation is disabled in System Settings."
+        case 300, 301: return "Recognizer initialization failed or canceled."
+        default: break
+        }
+    } else if domain == "AVFoundationErrorDomain" {
+        switch code {
+        case -11828: return "Cannot open file. Ensure it is a CoreAudio-supported format (WAV, MP3, M4A, FLAC, AIFF). OGG and WMA are not supported."
+        case -11829: return "File is unreadable, damaged, or cannot be parsed."
+        case -11800: return "Generic media failure. The file might be corrupted or use an unsupported codec."
+        default: break
+        }
+    }
+    
+    return "Ensure the file exists and is a supported format. Check System Settings for Dictation/Language models."
+}
+
+func emitErrorAndExit(domain: String, code: Int, message: String, hint: String? = nil, extra: [String: Any]? = nil) -> Never {
     var errorResponse: [String: Any] = [
         "error": true,
         "domain": domain,
@@ -66,13 +122,19 @@ func emitErrorAndExit(domain: String, code: Int, message: String, hint: String? 
     if let hint = hint {
         errorResponse["hint"] = hint
     }
+    if let extra = extra {
+        for (key, value) in extra {
+            errorResponse[key] = value
+        }
+    }
 
     if let jsonData = try? JSONSerialization.data(withJSONObject: errorResponse),
        let jsonString = String(data: jsonData, encoding: String.Encoding.utf8) {
-        // Write to stderr so it doesn't pollute stdout for piping
-        if let errData = (jsonString + "\n").data(using: .utf8) {
-            FileHandle.standardError.write(errData)
-        }
+        print(jsonString)
+        fflush(stdout)
+    } else {
+        // keep stdout JSON-only, plain text to stderr.
+        FileHandle.standardError.write(Data("Error [\(domain) \(code)]: \(message)\n".utf8))
     }
     exit(1)
 }
@@ -84,6 +146,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
         let defaultLocaleId = getDefaultLocaleIdentifier()
+        let offlineLocales = getOfflineSupportedLocales()
+
         var locale = Locale(identifier: defaultLocaleId)
         var inputFilePath: String? = nil
         var finalOnly = false
@@ -131,7 +195,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 		// If --help is passed, OR if no input file and stdin is an interactive terminal (TTY)
         let isStdinTTY = isatty(STDIN_FILENO) != 0
         if showHelp || (inputFilePath == nil && isStdinTTY) {
-            printHelp(defaultLocale: defaultLocaleId)
+            printHelp(defaultLocale: defaultLocaleId, offlineLocales: offlineLocales)
             app.terminate(self)
             exit(0)
         }
@@ -139,11 +203,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let speechRecognizer = SFSpeechRecognizer(locale: locale)
         
         guard let guardedSpeechRecognizer = speechRecognizer else {
+            let supported = SFSpeechRecognizer.supportedLocales().map { $0.identifier }.sorted()
             emitErrorAndExit(
                 domain: "SFSpeechRecognizer",
                 code: 400,
                 message: "Unable to create a SpeechRecognizer object for locale '\(locale.identifier)'.",
-                hint: "The language code is unsupported. Run with --help to see available locales."
+                hint: "The language code is unsupported. Run with --help to see available locales.",
+                extra: ["supportedLocales": supported]
+            )
+        }
+
+		if localOnly && !guardedSpeechRecognizer.supportsOnDeviceRecognition {
+            emitErrorAndExit(
+                domain: "SFSpeechRecognizer",
+                code: 400,
+                message: "Locale '\(locale.identifier)' does not support on-device recognition.",
+                hint: "Run with --help to see which locales support --local-only, or download the language model in System Settings."
             )
         }
 
@@ -192,7 +267,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             domain: nsError.domain,
                             code: nsError.code,
                             message: error.localizedDescription,
-                            hint: "Ensure the file exists and is a CoreAudio-supported format (WAV, MP3, M4A, FLAC, AIFF). OGG and WMA are not supported."
+                            hint: getHint(for: nsError)
                         )
                     } else {
                         // Success!
@@ -205,6 +280,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if let filePath = inputFilePath {
                 // FILE MODE: Let Apple's framework decode the audio file
                 let url = URL(fileURLWithPath: filePath)
+
+                // Check audio duration and warn if > 60 seconds
+                if (!localOnly) {
+                    let asset = AVURLAsset(url: url)
+                    let durationSeconds = CMTimeGetSeconds(asset.duration)
+                    if !durationSeconds.isNaN && durationSeconds > 60.0 {
+                        emitWarning("Audio is \(Int(durationSeconds))s long. Apple's Speech framework has a 1-minute limit. Only the first 60 seconds will be transcribed.")
+                    }
+                }
+
                 let request = SFSpeechURLRecognitionRequest(url: url)
                 request.shouldReportPartialResults = !finalOnly
                 if localOnly { request.requiresOnDeviceRecognition = true }
